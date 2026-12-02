@@ -299,8 +299,14 @@ jobs:
           set -e
           command -v go || { echo "找不到 go（BoringSSL 编译必需）"; exit 1; }
           go version
+          # CMAKE_POSITION_INDEPENDENT_CODE=ON：BoringSSL 静态库必须 -fPIC。
+          # x86_64 链共享库时非 PIC 目标会报
+          #   relocation R_X86_64_PC32 against symbol `stderr@@GLIBC_2.2.5'
+          #   can not be used when making a shared object; recompile with -fPIC
+          # （aarch64 的 GOT 重定位更宽松所以侥幸能过，Android NDK 默认即 PIC）。
           cmake -S . -B build/linux-${{ matrix.arch }} -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DQJS_USE_BORINGSSL_SOURCE=ON \
             -DQJS_ENABLE_JSON5=OFF \
             -DBUILD_TESTING=OFF
