@@ -256,6 +256,94 @@ jobs:
           name: dll-windows-x64
           path: out/*.dll
 
+  # Linux glibc 原生构建：给 DsPlayer 的 packages/tvbox_native/native/linux/{x64,arm64}
+  # 提供与 Android/Windows 同源的引擎（CI/开发机本地测试用，不进 Android 运行时）。
+  #
+  # 为什么必须单独一个 job：Linux 那份是 **glibc 原生**（NEEDED libm.so.6 /
+  # ld-linux-aarch64.so.1），与 Android（bionic：libm.so/liblog.so）不可互换——
+  # 把 Android so 拷进 native/linux/ 会让 Linux 测试 dlopen 直接失败。
+  #
+  # arm64 用 ubuntu-24.04-arm 原生 runner（GitHub 已免费开放公开仓 arm64 runner），
+  # 避免交叉编译工具链与 BoringSSL 汇编生成的坑。
+  build-linux:
+    name: Build linux-${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runs-on: ubuntu-22.04
+          - arch: arm64
+            runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # BoringSSL 源码编译需要 Go（生成汇编/表格）+ nasm（x86_64 优化汇编）
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Install build deps
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build nasm
+
+      - name: Configure
+        run: |
+          set -e
+          command -v go || { echo "找不到 go（BoringSSL 编译必需）"; exit 1; }
+          go version
+          cmake -S . -B build/linux-${{ matrix.arch }} -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_USE_BORINGSSL_SOURCE=ON \
+            -DQJS_ENABLE_JSON5=OFF \
+            -DBUILD_TESTING=OFF
+
+      - name: Build
+        run: cmake --build build/linux-${{ matrix.arch }} -j"$(nproc)"
+
+      - name: Collect and verify
+        run: |
+          set -e
+          arch="${{ matrix.arch }}"
+          mkdir -p out
+          so="build/linux-$arch/libquickjs_bridge.so"
+          [ -f "$so" ] || { echo "未找到产物: $so"; find build -name '*.so' | head; exit 1; }
+          cp "$so" "out/libquickjs_bridge-linux-$arch.so"
+          echo "===== 产物校验 ====="
+          readelf -h "$so" | grep -E 'Class|Machine' | sed 's/^/  /'
+          echo "  so 大小: $(du -h "$so" | cut -f1)"
+          # 必须是 glibc 动态依赖（不是 bionic）—— 这是本 job 存在的理由
+          echo "  动态依赖:"
+          readelf -d "$so" | grep NEEDED | sed 's/.*\[/    /;s/\]//'
+          if readelf -d "$so" | grep -q 'liblog\.so'; then
+            echo "错误：产物依赖 bionic 的 liblog.so，不是 glibc 构建" >&2; exit 1
+          fi
+          # 符号基线校验（与 abi/exports.txt 逐条对齐）
+          mapfile -t expect < <(grep -vE '^\s*(#|$)' abi/exports.txt | tr -d '\r')
+          mapfile -t actual < <(nm -D --defined-only "$so" | awk '$2=="T"{print $3}' | sort)
+          echo "  导出符号数：期望 ${#expect[@]}，实际 ${#actual[@]}"
+          missing=$(comm -23 <(printf '%s\n' "${expect[@]}" | sort) <(printf '%s\n' "${actual[@]}"))
+          if [ -n "$missing" ]; then echo "缺少导出符号："; echo "$missing" | sed 's/^/    /'; exit 1; fi
+          extra=$(comm -13 <(printf '%s\n' "${expect[@]}" | sort) <(printf '%s\n' "${actual[@]}"))
+          if [ -n "$extra" ]; then
+            echo "新增导出符号（若为有意新增，请同步 abi/exports.txt + Dart 绑定 + 升本体版本）："
+            echo "$extra" | sed 's/^/    /'
+          fi
+          echo "  符号校验通过"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: so-linux-${{ matrix.arch }}
+          path: out/*.so
+
   # Dart 包校验：analyze + 用真实 Windows DLL 跑引擎测试。
   # 这是绑定层的**行为验证**——函数签名写错、结构体布局不符、内存管理漏 free
   # 都只会在真正调用的那一刻暴露，静态分析查不出来。
@@ -301,7 +389,7 @@ jobs:
   # 手动触发需勾选 release。PR 不发布（event_name 为 pull_request）。
   release:
     name: Release
-    needs: [build, dart-check]
+    needs: [build, dart-check, build-linux]
     if: ${{ github.event_name == 'push' || github.event.inputs.release == 'true' }}
     runs-on: ubuntu-22.04
     steps:
@@ -322,6 +410,13 @@ jobs:
           merge-multiple: true
           path: out
 
+      - name: Download linux so
+        uses: actions/download-artifact@v7
+        with:
+          pattern: so-linux-*
+          merge-multiple: true
+          path: out
+
       - name: Prepare release assets
         run: |
           set -e
@@ -331,11 +426,12 @@ jobs:
           sha256sum libquickjs_bridge-*.so quickjs_bridge-*.dll > SHA256SUMS
           md5sum libquickjs_bridge-*.so quickjs_bridge-*.dll > MD5SUMS
           {
-            echo "# quickjs_bridge Android 构建"
+            echo "# quickjs_bridge Android + Windows + Linux 构建"
             echo
             echo "- 构建时间（UTC）：$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             echo "- 提交：\`${GITHUB_SHA}\`"
-            echo "- NDK \`${NDK_VERSION}\` ｜ CMake \`${CMAKE_VERSION}\` ｜ platform \`${ANDROID_PLATFORM}\`"
+            echo "- Android：NDK \`${NDK_VERSION}\` ｜ CMake \`${CMAKE_VERSION}\` ｜ platform \`${ANDROID_PLATFORM}\`"
+            echo "- Windows：MinGW-w64 x64 ｜ Linux：Ubuntu glibc 原生（x64 / arm64）"
             echo "- 引擎：QuickJS + BoringSSL（源码编译，Go 生成）+ lexbor/sqlite3/zlib/wasm3"
             echo
             echo "## 产物"
@@ -348,6 +444,10 @@ jobs:
             echo
             echo 'DsPlayer「QJS 引擎插件」（plugin_qjs）的 so 载体：'
             echo '`libquickjs_bridge-<abi>.so` → `plugin_qjs/app/src/main/jniLibs/<abi>/libquickjs_bridge.so`。'
+            echo
+            echo '**Linux 产物（`libquickjs_bridge-linux-<arch>.so`）**是 glibc 原生构建，'
+            echo '供 DsPlayer 的 `packages/tvbox_native/native/linux/{x64,arm64}/`（CI/开发机测试用），'
+            echo '**不可**放进 Android jniLibs（bionic 与 glibc 的 libm/liblog 依赖不兼容）。'
             echo
             echo '**ABI 契约**：本 so 的导出函数签名（如 `qjs_set_callbacks` 首参 ctx）'
             echo '与 DsPlayer 的 Dart FFI 绑定严格对应，改签名 = 改 ABI ——'
