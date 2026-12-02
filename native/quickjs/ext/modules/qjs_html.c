@@ -603,6 +603,32 @@ static JSValue qjs_doc_html_data(JSContext *ctx, JSValueConst this_val,
     return qjs_sb_to_js(ctx, &sb);
 }
 
+/* $.text() - return the text content of the whole document (R21).
+ *
+ * drpy3 bundle 的 htmlParser 里 `parse === 'body&&Text' || parse === 'Text'`
+ * 走 `doc.text()` 特判；so 此前只给 load() 返回的 $ 函数挂了 .html()/.root()，
+ * 缺 .text() → 该分支必抛 TypeError。影响面：12 套内置模板里「默认」模板的
+ * tab_text/list_text 全是 `body&&Text`，CMS 源选集名会全挂。
+ * 与 Cheerio 对象上的 .text() 同语义：取整个文档的 textContent。 */
+static JSValue qjs_doc_text_data(JSContext *ctx, JSValueConst this_val,
+                                  int argc, JSValueConst *argv,
+                                  int magic, JSValueConst *func_data)
+{
+    qjs_cheeriodoc_t *doc = JS_GetOpaque(func_data[0], QJS_CORE_CLASS_ID_CHEERIO_DOC);
+    if (!doc)
+        return JS_ThrowInternalError(ctx, "cheerio document not initialized");
+
+    qjs_sb_t sb; qjs_sb_init(&sb);
+    lxb_dom_node_t *root = (lxb_dom_node_t *)
+        lxb_dom_document_root(&doc->document->dom_document);
+    if (root) {
+        size_t len;
+        const lxb_char_t *t = lxb_dom_node_text_content(root, &len);
+        if (t && len > 0) qjs_ser_cb(t, len, &sb);
+    }
+    return qjs_sb_to_js(ctx, &sb);
+}
+
 /* $.root() - return a Cheerio object wrapping the document root */
 static JSValue qjs_doc_root_data(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv,
@@ -695,9 +721,13 @@ static JSValue qjs_cheerio_load(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(fn))
         return JS_EXCEPTION;
 
-    /* Attach .html() and .root() methods to the function */
+    /* Attach .html() / .text() / .root() methods to the function
+     * （.text() 为 R21 补：drpy3 htmlParser 的 'body&&Text' 特判依赖它） */
     JSValue html_fn = JS_NewCFunctionData(ctx, qjs_doc_html_data, 0, 0, 1, data);
     JS_SetPropertyStr(ctx, fn, "html", html_fn);
+
+    JSValue text_fn = JS_NewCFunctionData(ctx, qjs_doc_text_data, 0, 0, 1, data);
+    JS_SetPropertyStr(ctx, fn, "text", text_fn);
 
     JSValue root_fn = JS_NewCFunctionData(ctx, qjs_doc_root_data, 0, 0, 1, data);
     JS_SetPropertyStr(ctx, fn, "root", root_fn);
