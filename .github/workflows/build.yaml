@@ -448,10 +448,16 @@ jobs:
           file "$merged" | sed 's/^/  /'
           # 符号基线校验：静态库用 nm（非 nm -D，那是动态符号表）
           # 取全局定义符号（T），与 abi/exports.txt 对齐
-          mapfile -t expect < <(grep -vE '^\s*(#|$)' abi/exports.txt | tr -d '\r')
-          mapfile -t actual < <(nm -gU "$merged" 2>/dev/null | awk '$2=="T"{print $3}' | sort -u)
-          echo "  导出符号数：期望 ${#expect[@]}，实际 ${#actual[@]}"
-          missing=$(comm -23 <(printf '%s\n' "${expect[@]}" | sort) <(printf '%s\n' "${actual[@]}"))
+          #
+          # ⚠️ 不用 mapfile：macOS 自带 bash 3.2 没有它（bash 4+ 才有），
+          # 2026-12-04 实测报 "mapfile: command not found" exit 127。
+          # 用 sort -u 落临时文件 + grep -f 计数，POSIX 兼容。
+          expect_file=$(mktemp); actual_file=$(mktemp)
+          trap 'rm -f "$expect_file" "$actual_file"' EXIT
+          grep -vE '^\s*(#|$)' abi/exports.txt | tr -d '\r' | sort -u > "$expect_file"
+          nm -gU "$merged" 2>/dev/null | awk '$2=="T"{print $3}' | sort -u > "$actual_file"
+          echo "  导出符号数：期望 $(wc -l < "$expect_file" | tr -d ' ')，实际 $(wc -l < "$actual_file" | tr -d ' ')"
+          missing=$(comm -23 "$expect_file" "$actual_file")
           if [ -n "$missing" ]; then
             echo "缺少导出符号（静态库符号被 -fvisibility=hidden 藏了？）："
             echo "$missing" | sed 's/^/    /'; exit 1
