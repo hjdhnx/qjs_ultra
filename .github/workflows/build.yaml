@@ -513,11 +513,17 @@ jobs:
           path: out/*.a
 
   # 把三个 slice 合成 xcframework（必须在 macOS 上，xcodebuild 是 Apple 工具）。
-  # 依赖三个 build-ios 全绿——少一档就合成残缺包，所以这里全等。
+  #
+  # ⚠️ 本 job 设为 continue-on-error：它的产物（xcframework.zip）只是**便利包装**，
+  # 真正的消费物是三个裸 .a（DsPlayer 用 ios_qjs_setup.ps1 单文件容错拼装）。
+  # 若因 xcodebuild 结构变化/上游头文件变更等原因挂了，不该连带阻断 Release
+  # ——否则三个 .a 白构建（2026-12-04 实测踩过：cp 一个不存在的头文件就让
+  # Release 整个被 skip）。
   build-ios-xcframework:
     name: Assemble ios xcframework
     needs: [build-ios]
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -532,26 +538,32 @@ jobs:
       - name: Assemble xcframework
         run: |
           set -e
+          # 注意：本 job 的 checkout 在 $GITHUB_WORKSPACE，out/ 是下载的 artifact。
+          # 下面的 cd out 只影响文件定位，仓内文件要回 ../ 取。
+          SRC_ROOT="$PWD"
           cd out
           ls -la
           # device slice（iphoneos/arm64）与 sim slice（iphonesimulator）必须分两个
           # .a 给 xcframework——跨 SDK 不能 lipo 合并（LC_BUILD_VERSION 不同）。
-          mkdir -p xc/device xc/sim xc/Headers
+          mkdir -p xc/device xc/sim
           cp libquickjs_bridge-ios-iphoneos-arm64.a xc/device/libquickjs_bridge.a
           if [ -f libquickjs_bridge-ios-iphonesimulator-x86_64.a ]; then
             lipo -create \
               libquickjs_bridge-ios-iphonesimulator-arm64.a \
               libquickjs_bridge-ios-iphonesimulator-x86_64.a \
               -output xc/sim/libquickjs_bridge.a
+            echo "sim slice: arm64 + x86_64 已 lipo 合并"
           else
             cp libquickjs_bridge-ios-iphonesimulator-arm64.a xc/sim/libquickjs_bridge.a
+            echo "sim slice: 仅 arm64（上游 x86_64 档未产出）"
           fi
-          # FFI 用不到头，但原生侧/调试需要；bridge 头在仓内
-          cp ../bridge/quickjs_bridge.h xc/Headers/
+          # bridge 没有独立头文件（函数声明在 .c 内，Dart 侧走 FFI 按名查找），
+          # 所以不传 -headers。2026-12-04 实测：曾 cp ../bridge/quickjs_bridge.h
+          # 直接 No such file 让整个 job 挂掉。
           rm -rf quickjs_bridge.xcframework
           xcodebuild -create-xcframework \
-            -library xc/device/libquickjs_bridge.a -headers xc/Headers \
-            -library xc/sim/libquickjs_bridge.a    -headers xc/Headers \
+            -library xc/device/libquickjs_bridge.a \
+            -library xc/sim/libquickjs_bridge.a \
             -output quickjs_bridge.xcframework
           # zip（Release 单文件更好取）
           ditto -c -k --sequesterRsrc --keepParent quickjs_bridge.xcframework \
@@ -609,8 +621,17 @@ jobs:
   # 手动触发需勾选 release。PR 不发布（event_name 为 pull_request）。
   release:
     name: Release
+    # build-ios-xcframework 是 continue-on-error 的便利产物，不作为硬依赖——
+    # 用 always() 后逐个判必需 job，避免它失败连带 Release 被 skip。
     needs: [build, dart-check, build-linux, build-ios-xcframework]
-    if: ${{ github.event_name == 'push' || github.event.inputs.release == 'true' }}
+    if: >-
+      ${{
+        always() &&
+        (github.event_name == 'push' || github.event.inputs.release == 'true') &&
+        needs.build.result == 'success' &&
+        needs.dart-check.result == 'success' &&
+        needs.build-linux.result == 'success'
+      }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -644,7 +665,10 @@ jobs:
           merge-multiple: true
           path: out
 
-      - name: Download ios xcframework
+      - name: Download ios xcframework（可选，缺了不阻断）
+        # xcframework 是便利包装，三个裸 .a 才是消费物。assemble job 是
+        # continue-on-error 的，可能没产出 → 这里不能因缺 artifact 而失败。
+        continue-on-error: true
         uses: actions/download-artifact@v7
         with:
           name: ios-xcframework
