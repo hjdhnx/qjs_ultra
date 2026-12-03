@@ -411,9 +411,14 @@ jobs:
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DQJS_USE_BORINGSSL_SOURCE=ON \
             -DQJS_ENABLE_JSON5=OFF \
+            -DQJS_ENABLE_LTO=OFF \
             -DBUILD_TESTING=OFF
-          # 确认真的走的是 STATIC（SHARED 在 iOS 上签名会失败）
-          grep -q "quickjs_bridge.*STATIC" "build/ios-${{ matrix.sdk }}-${{ matrix.arch }}/CMakeCache.txt" 2>/dev/null || true
+          # QJS_ENABLE_LTO=OFF 是必须的（2026-12-04 实测）：
+          # ext/CMakeLists.txt 有一处**独立的** INTERPROCEDURAL_OPTIMIZATION
+          # 开关，与根 CMakeLists 的 -flto 编译选项是两条路径。只去掉后者的话
+          # 产物仍是 LLVM bitcode（libtool 静默丢对象 / lipo 报
+          # "Unknown attribute kind" / xcodebuild 报 "Unknown header: 0xb17c0de"）。
+          grep -i "LTO" "build/ios-${{ matrix.sdk }}-${{ matrix.arch }}/CMakeCache.txt" | head -3 || true
 
       - name: Build
         run: cmake --build "build/ios-${{ matrix.sdk }}-${{ matrix.arch }}" -j"$(sysctl -n hw.ncpu)"
@@ -543,15 +548,21 @@ jobs:
           SRC_ROOT="$PWD"
           cd out
           ls -la
-          # device slice（iphoneos/arm64）与 sim slice（iphonesimulator）必须分两个
-          # .a 给 xcframework——跨 SDK 不能 lipo 合并（LC_BUILD_VERSION 不同）。
+          # device slice（iphoneos/arm64）与 sim slice（iphonesimulator）必须分
+          # 两个 .a 给 xcframework——跨 SDK 不能合并（LC_BUILD_VERSION 不同）。
           mkdir -p xc/device xc/sim
           cp libquickjs_bridge-ios-iphoneos-arm64.a xc/device/libquickjs_bridge.a
           if [ -f libquickjs_bridge-ios-iphonesimulator-x86_64.a ]; then
-            lipo -create \
+            # lipo -create 只在两个输入都是合法 Mach-O/ar 时可用。
+            # 若产物含 LLVM bitcode（LTO 没关），lipo 会报
+            # "Unknown attribute kind" —— 此时直接失败更清楚，别产残缺包。
+            if ! lipo -create \
               libquickjs_bridge-ios-iphonesimulator-arm64.a \
               libquickjs_bridge-ios-iphonesimulator-x86_64.a \
-              -output xc/sim/libquickjs_bridge.a
+              -output xc/sim/libquickjs_bridge.a; then
+              echo "::error::lipo 合并 sim slice 失败（产物可能含 LLVM bitcode，检查 QJS_ENABLE_LTO=OFF 是否生效）"
+              exit 1
+            fi
             echo "sim slice: arm64 + x86_64 已 lipo 合并"
           else
             cp libquickjs_bridge-ios-iphonesimulator-arm64.a xc/sim/libquickjs_bridge.a
@@ -679,15 +690,15 @@ jobs:
           set -e
           cd out
           ls -la
-          # 注：xcframework 由各 build-ios job 在 macOS 上各自生成并 zip 上传
-          # （xcodebuild -create-xcframework 只在 macOS 有），这里不再组装。
-          # 覆盖 so 与 dll（Windows 需 MSYS 的 sha256sum，本 job 跑在 ubuntu）
-          sha256sum libquickjs_bridge-*.so quickjs_bridge-*.dll \
-                    libquickjs_bridge-ios-*.a quickjs_bridge-ios-xcframework.zip \
-            > SHA256SUMS
-          md5sum libquickjs_bridge-*.so quickjs_bridge-*.dll \
-                 libquickjs_bridge-ios-*.a quickjs_bridge-ios-xcframework.zip \
-            > MD5SUMS
+          # xcframework.zip 是可选产物（assemble job continue-on-error）。
+          # 这里必须用动态清单：硬写不存在的文件名会让 sha256sum 直接失败
+          #（2026-12-04 实锤：Release job 因此红了一次）。
+          assets=$(ls libquickjs_bridge-*.so quickjs_bridge-*.dll \
+                       libquickjs_bridge-ios-*.a quickjs_bridge-ios-xcframework.zip 2>/dev/null || true)
+          if [ -z "$assets" ]; then echo "::error::out/ 无任何产物"; exit 1; fi
+          echo "$assets" | tr ' ' '\n' | grep -v '^$' > /tmp/assets.txt
+          xargs -a /tmp/assets.txt sha256sum > SHA256SUMS
+          xargs -a /tmp/assets.txt md5sum    > MD5SUMS
           {
             echo "# quickjs_bridge Android + Windows + Linux + iOS 构建"
             echo
@@ -700,9 +711,9 @@ jobs:
             echo
             echo "## 产物"
             echo
-            for f in libquickjs_bridge-*.so quickjs_bridge-*.dll libquickjs_bridge-ios-*.a quickjs_bridge-ios-xcframework.zip; do
+            while IFS= read -r f; do
               printf -- '- `%s`（%s，sha256 %s…）\n' "$f" "$(du -h "$f" | cut -f1)" "$(sha256sum "$f" | cut -c1-16)"
-            done
+            done < /tmp/assets.txt
             echo
             echo "## 用途"
             echo
