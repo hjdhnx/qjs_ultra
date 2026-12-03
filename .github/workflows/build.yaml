@@ -446,16 +446,24 @@ jobs:
           lipo -info "$merged" | sed 's/^/  /'
           echo "  大小: $(du -h "$merged" | cut -f1)"
           file "$merged" | sed 's/^/  /'
+          # 诊断：先确认 bridge 那层自己的符号在（缺了说明 libtool 合并丢了）
+          echo "  --- bridge 原始 archive 的 qjs_* 符号数：$(nm -g --defined-only "$lib" 2>/dev/null | grep -c ' T _\?qjs_' || echo 0)"
+          nm -g --defined-only "$lib" 2>/dev/null | grep ' T _\?qjs_' | head -3 | sed 's/^/      /'
+          echo "  --- merged archive 的 qjs_* 符号数：$(nm -g --defined-only "$merged" 2>/dev/null | grep -c ' T _\?qjs_' || echo 0)"
           # 符号基线校验：静态库用 nm（非 nm -D，那是动态符号表）
-          # 取全局定义符号（T），与 abi/exports.txt 对齐
+          # 取**已定义**的全局符号（T），与 abi/exports.txt 对齐。
           #
-          # ⚠️ 不用 mapfile：macOS 自带 bash 3.2 没有它（bash 4+ 才有），
-          # 2026-12-04 实测报 "mapfile: command not found" exit 127。
-          # 用 sort -u 落临时文件 + grep -f 计数，POSIX 兼容。
+          # ⚠️ 两个坑（2026-12-04 实测）：
+          #  ① macOS 的 `nm -gU` 里 -U 是「只显示 **未定义** 符号」，与 Linux
+          #     的 -U（显示未定义）语义不同但方向一样——用它取导出符号恒为空。
+          #     必须用 --defined-only。
+          #  ② Mach-O 符号名带前导下划线（_qjs_eval），要去掉才能与
+          #     abi/exports.txt（ELF 风格裸名）对齐。
           expect_file=$(mktemp); actual_file=$(mktemp)
           trap 'rm -f "$expect_file" "$actual_file"' EXIT
           grep -vE '^\s*(#|$)' abi/exports.txt | tr -d '\r' | sort -u > "$expect_file"
-          nm -gU "$merged" 2>/dev/null | awk '$2=="T"{print $3}' | sort -u > "$actual_file"
+          nm -g --defined-only "$merged" 2>/dev/null \
+            | awk '$2=="T"{print $3}' | sed 's/^_//' | sort -u > "$actual_file"
           echo "  导出符号数：期望 $(wc -l < "$expect_file" | tr -d ' ')，实际 $(wc -l < "$actual_file" | tr -d ' ')"
           missing=$(comm -23 "$expect_file" "$actual_file")
           if [ -n "$missing" ]; then
