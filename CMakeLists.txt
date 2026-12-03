@@ -21,10 +21,21 @@ set(QJS_DIR ${PROJ_ROOT}/native/quickjs)
 # ---- 引擎自包含静态库（含全部扩展与第三方库）----
 add_subdirectory(${EXT_DIR} ${CMAKE_BINARY_DIR}/qjs_engine EXCLUDE_FROM_ALL)
 
-# ---- bridge 共享库 ----
-add_library(quickjs_bridge SHARED
-        bridge/quickjs_bridge.c
-        )
+# ---- bridge 库 ----
+# iOS 只能静态链接（App Store / 侧载包禁止 dlopen 非随包签名二进制），
+# 其余平台维持 SHARED（so / dll / dylib 直接分发）。
+# 注意：iOS 静态库必须让宿主用 -force_load / -all_load 链接，否则 archive
+# 里没被引用的目标文件会被链接器丢弃，qjs_* 符号在 DynamicLibrary.process()
+# 里取不到（详见 README「iOS 接入」）。
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    add_library(quickjs_bridge STATIC
+            bridge/quickjs_bridge.c
+            )
+else()
+    add_library(quickjs_bridge SHARED
+            bridge/quickjs_bridge.c
+            )
+endif()
 # 引擎头（quickjs.h / cutils.h / quickjs-libc.h）与 ext 公共头由
 # qjs_engine 的 PUBLIC include 提供，这里补充 quickjs 根目录供 libc 头解析
 target_include_directories(quickjs_bridge PRIVATE ${QJS_DIR})
@@ -65,6 +76,13 @@ set(_QJS_LINK_FLAGS
     -Wl,--exclude-libs,ALL
     -Wl,--strip-all
 )
+
+# iOS 是 STATIC 目标，不存在「链接期选项」这回事——传 -Wl,* 给静态库无意义
+# 且 apple ld 不认 GNU 风格参数（--exclude-libs / --strip-all 会直接报错）。
+# 静态库只保留编译期优化；裁剪交给宿主 App 的最终链接（-dead_strip）。
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(_QJS_LINK_FLAGS "")
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Android")
     # 16KB 内存页对齐（Android 15+ 要求）
