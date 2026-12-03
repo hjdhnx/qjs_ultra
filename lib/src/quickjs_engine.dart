@@ -129,6 +129,24 @@ class QuickjsEngine implements JsEngine {
   static QuickjsEngine createWith(JsEngineConfig config, {String? libPath}) =>
       QuickjsEngine._(QjsBridge.open(path: libPath), config);
 
+  /// JSRuntime 地址（跨 isolate 中断用）。
+  ///
+  /// 消费方把 worker isolate 里的句柄上报给主 isolate，主侧经
+  /// [requestInterruptAt] 在任意线程置中断旗——同步执行期间
+  /// `Isolate.kill(immediate)` 会因栈上压着 quickjs C 帧而 SIGABRT，
+  /// 必须先让 JS 自己在下个检查点退出（2026-10-15 真机实锤）。
+  int get interruptHandle => _rt.address;
+
+  /// 跨 isolate 中断执行中的 JS（可在任意 isolate 调用，只做原子写）。
+  ///
+  /// [handle] 为 worker 上报的 [interruptHandle]；引擎已释放后调用是
+  /// use-after-free——调用方必须保证 worker 未退出。
+  static void requestInterruptAt(int handle, {String? libPath}) {
+    if (handle == 0) return;
+    QjsBridge.open(path: libPath)
+        .requestInterrupt(Pointer<Void>.fromAddress(handle));
+  }
+
   // ---------- JsEngine ----------
 
   @override
