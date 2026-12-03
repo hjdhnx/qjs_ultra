@@ -881,7 +881,11 @@ if(BUILD_TESTING)
   endif()
 endif()
 
-if(INSTALL_ENABLED)
+# [qjs_ultra patch 2026-12-04] iOS 交叉编译时 bssl 被建成 MACOSX_BUNDLE，
+# install(TARGETS bssl) 缺 BUNDLE DESTINATION 会直接 CMake Error（上游未覆盖
+# iOS 场景）。qjs_ultra 只消费静态库、不需要 install 规则，故 iOS 下跳过。
+# 上游修好后可删本守卫（原样保留 install 内容）。
+if(INSTALL_ENABLED AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   install(TARGETS crypto ssl EXPORT OpenSSLTargets)
   install(TARGETS bssl)
   install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
