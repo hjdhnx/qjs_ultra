@@ -431,15 +431,36 @@ jobs:
           # CMake 的 STATIC 目标不传递依赖：libquickjs_bridge.a 里只有 bridge
           # 自己的 .o，引擎与 BoringSSL 符号在别的 .a 里。宿主 App 若只链
           # bridge.a 会报一堆 undefined symbol（qjs_* 依赖 JS_* / CRYPTO_*）。
-          # libtool -static 把这些 archive 合成一个，宿主 -force_load 一个即可。
+          #
+          # 用 libtool -static 合成一个。三个**实测坑**（2026-12-04）：
+          #  ① 必须排除 CMakeLTOTest 残留（CMakeFiles/_CMakeLTOTest-*/bin/libfoo.a）
+          #     —— 那是 CMake 探测 LTO 的临时产物，混进来会干扰合并；
+          #  ② bridge.a 必须**显式列在最前**，且合并后要校验它在（曾出现
+          #     合并结果里 431 个成员全是引擎/BoringSSL、bridge 整层丢失）；
+          #  ③ -o 目标必须预先删除，防某些 libtool 版本 append 而非覆盖。
           merged="out/libquickjs_bridge-ios-$sdk-$arch.a"
-          deps=$(find "$bdir" -name '*.a' ! -path "$lib" | tr '\n' ' ')
+          rm -f "$merged"
+          deps=$(find "$bdir" -name '*.a' \
+                   ! -path "$lib" \
+                   ! -path '*_CMakeLTOTest-*' \
+                 | tr '\n' ' ')
           echo "合并依赖库：$deps"
           if [ -n "$deps" ]; then
             # shellcheck disable=SC2086
             libtool -static -o "$merged" "$lib" $deps
           else
             cp "$lib" "$merged"
+          fi
+
+          # 硬校验：合并结果里必须真有 bridge 的对象文件，否则后面符号校验
+          # 会假阳性（-g --defined-only 取不到符号时 comm 的 missing 反而可能
+          # 因两边都空而"通过"）。这里直接数 qjs_ 符号，缺了就立刻失败。
+          qjs_count=$(nm -g --defined-only "$merged" 2>/dev/null | grep -c ' T _\?qjs_')
+          echo "  合并后 qjs_* 符号数：$qjs_count（应为 67）"
+          if [ "$qjs_count" -lt 60 ]; then
+            echo "::error::合并后 qjs_* 符号缺失（$qjs_count/67），bridge 未正确合并"
+            echo "  bridge 原始 archive 符号数：$(nm -g --defined-only "$lib" 2>/dev/null | grep -c ' T _\?qjs_')"
+            exit 1
           fi
 
           echo "===== 产物校验 ====="
