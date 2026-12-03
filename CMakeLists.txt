@@ -131,9 +131,29 @@ char *strndup(const char *s, size_t n) {
     target_sources(quickjs_bridge PRIVATE ${CMAKE_BINARY_DIR}/mingw_compat_sized_delete.cpp)
 endif()
 
+# iOS 关掉 LTO（2026-12-04 实测根因）：
+#   -flto=thin 让 .o 变成 LLVM bitcode 而非 Mach-O object，`libtool -static`
+#   不认 bitcode、静默丢弃 → 合并后的 .a 里 bridge 那层整个消失（qjs_* 符号
+#   0 个），而 CI 原地 nm 有时还能读到（读的是未合并的 $lib）→ 假阳性。
+#   静态库不需要 LTO：宿主 App 最终链接时开 LTO 会一并优化，效果等价。
+set(_QJS_OPT_FLAGS_IOS
+    -O2
+    -Wno-format-truncation
+    -Wno-stringop-overflow
+    -fno-strict-aliasing
+    -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
+)
+
 if(_QJS_OPT_FLAGS)
-    target_compile_options(quickjs_bridge PRIVATE ${_QJS_OPT_FLAGS})
-    target_link_options(quickjs_bridge PRIVATE ${_QJS_LINK_FLAGS})
-    # LTO 链接需要引擎静态库也参与，将优化传给 qjs_engine 的编译
-    target_compile_options(qjs_engine PRIVATE ${_QJS_OPT_FLAGS})
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_compile_options(quickjs_bridge PRIVATE ${_QJS_OPT_FLAGS_IOS})
+        target_compile_options(qjs_engine PRIVATE ${_QJS_OPT_FLAGS_IOS})
+    else()
+        target_compile_options(quickjs_bridge PRIVATE ${_QJS_OPT_FLAGS})
+        target_link_options(quickjs_bridge PRIVATE ${_QJS_LINK_FLAGS})
+        # LTO 链接需要引擎静态库也参与，将优化传给 qjs_engine 的编译
+        target_compile_options(qjs_engine PRIVATE ${_QJS_OPT_FLAGS})
+    endif()
 endif()

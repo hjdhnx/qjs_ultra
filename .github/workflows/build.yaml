@@ -452,9 +452,19 @@ jobs:
             cp "$lib" "$merged"
           fi
 
-          # 硬校验：合并结果里必须真有 bridge 的对象文件，否则后面符号校验
-          # 会假阳性（-g --defined-only 取不到符号时 comm 的 missing 反而可能
-          # 因两边都空而"通过"）。这里直接数 qjs_ 符号，缺了就立刻失败。
+          # 硬校验（**不依赖 nm**，2026-12-04 第五轮假阳性教训）：
+          # nm 读 LTO bitcode 或空 archive 时会静默返回 0 行，让 comm 那套
+          # 「两边都空 → missing 也空 → 通过」的判据失效。改用 ar t 直接看
+          # archive 成员表——bridge.c.o 在不在是物理事实，无歧义。
+          bridge_objs=$(ar t "$merged" 2>/dev/null | grep -c 'quickjs_bridge.*\.o' || echo 0)
+          echo "  合并后 archive 里 bridge 目标文件数：$bridge_objs（应为 1）"
+          if [ "$bridge_objs" -lt 1 ]; then
+            echo "::error::合并后的 .a 里没有 quickjs_bridge.c.o —— bridge 层丢失"
+            echo "  merged 成员总数：$(ar t "$merged" 2>/dev/null | wc -l)"
+            echo "  bridge 原始 archive 成员：$(ar t "$lib" 2>/dev/null | head -3)"
+            exit 1
+          fi
+
           qjs_count=$(nm -g --defined-only "$merged" 2>/dev/null | grep -c ' T _\?qjs_')
           echo "  合并后 qjs_* 符号数：$qjs_count（应为 67）"
           if [ "$qjs_count" -lt 60 ]; then
