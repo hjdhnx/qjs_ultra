@@ -751,6 +751,8 @@ jobs:
           files: |
             out/libquickjs_bridge-*.so
             out/quickjs_bridge-*.dll
+            out/libquickjs_bridge-ios-*.a
+            out/quickjs_bridge-ios-xcframework.zip
             out/SHA256SUMS
             out/MD5SUMS
             out/BUILD-INFO.md
