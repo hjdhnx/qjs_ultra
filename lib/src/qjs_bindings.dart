@@ -505,20 +505,38 @@ class QjsBridge {
 
   static QjsBridge? _instance;
 
+  /// iOS 内置引擎哨兵（与宿主 QjsPluginManager.iosBundledSentinel 同值）。
+  ///
+  /// iOS 禁止 dlopen 非随包签名二进制，quickjs 只能静态链接进主二进制
+  ///（-force_load libquickjs_bridge.a），没有文件可 open。宿主的
+  /// resolveLibPath() 在 iOS 上返回本哨兵，本层识别到它就走 process()
+  /// 取符号。缺这一分支的直接后果：`DynamicLibrary.open('__ios_bundled__')`
+  /// → dlopen 报 errno=2，dr3 源全红（2026-12-20 iOS 真机实锤）。
+  static const iosBundledSentinel = '__ios_bundled__';
+
   /// 打开 quickjs 动态库。
   ///
   /// [path] 支持 `path/to/lib.dll|so|dylib`；仅传目录时按平台默认名拼。
+  /// 传 [iosBundledSentinel] 时走 iOS 静态链接通道（process()）。
   static QjsBridge open({String? path}) {
     return _instance ??= QjsBridge._(_open(path));
   }
 
   static DynamicLibrary _open(String? path) {
+    // iOS 静态链接：符号在主二进制里，open 任何路径都不对（含哨兵）。
+    // 先判哨兵再判空，保证宿主显式传哨兵时也不误开文件。
+    if (path == iosBundledSentinel) return DynamicLibrary.process();
     if (path != null) {
       return DynamicLibrary.open(path);
     }
     final env = Platform.environment['QJS_ULTRA_LIB'];
     if (env != null && env.isNotEmpty) {
       return DynamicLibrary.open(env);
+    }
+    // iOS 兜底：即使宿主没传哨兵（path 为 null），也只能走 process()——
+    // 系统禁止 dlopen 非随包签名二进制，按默认名 open 必然失败。
+    if (Platform.isIOS) {
+      return DynamicLibrary.process();
     }
     if (Platform.isWindows) {
       return DynamicLibrary.open('quickjs_bridge.dll');
